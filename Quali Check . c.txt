@@ -1,0 +1,649 @@
+#include <WiFi.h>
+#include <ESPAsyncWebServer.h>
+#include <AsyncTCP.h>
+#include <WebSocketsServer.h>
+#include <Arduino_JSON.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <DHT.h>
+
+// =============================================================================
+// --- PIN DEFINITIONS & HARDWARE SETUP ---
+// =============================================================================
+#define I2C_SDA 21
+#define I2C_SCL 22
+#define DHT_PIN 4
+#define TURBIDITY_PIN 34
+#define ODOR_SENSOR_PIN 35
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+DHT dht(DHT_PIN, DHT11);
+
+// =============================================================================
+// --- WIFI & NETWORK CONFIGURATION ---
+// =============================================================================
+// !!! IMPORTANT !!!
+// REPLACE with your actual WiFi network credentials
+const char *ssid = "WIFI";
+const char *password = "123456789";
+
+
+AsyncWebServer server(80);
+WebSocketsServer webSocket = WebSocketsServer(81);
+
+// =============================================================================
+// --- GLOBAL VARIABLES & STATE MANAGEMENT ---
+// =============================================================================
+enum SystemState { S_IDLE, S_MEASURING, S_FINISHED };
+SystemState currentState = S_IDLE;
+SystemState lastState = S_IDLE;
+
+unsigned long measurementStartTime = 0;
+unsigned long measurementDuration = 0;
+unsigned long lastSensorReadTime = 0;
+unsigned long lastLcdUpdateTime = 0;
+
+String foodType = "none";
+int lcdDisplayIndex = 0;
+
+float temperature = 0.0;
+float humidity = 0.0;
+int odorValue = 0;
+int turbidityValue = 0;
+
+float tempSum = 0, humiditySum = 0;
+long odorSum = 0, turbiditySum = 0;
+int measurementCount = 0;
+
+// =============================================================================
+// --- WEB PAGE (HTML, CSS, JAVASCRIPT) ---
+// =============================================================================
+const char index_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ESP32 Food Quality Monitor</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        :root {
+            --primary-color: #2c3e50;
+            --secondary-color: #3498db;
+            --background-color: #ecf0f1;
+            --card-bg-color: #ffffff;
+            --text-color: #34495e;
+            --accent-color: #e74c3c;
+            --success-color: #2ecc71;
+        }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+            background-color: var(--background-color);
+            color: var(--text-color);
+            margin: 0;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        .container {
+            width: 100%;
+            max-width: 800px;
+        }
+        h1 {
+            color: var(--primary-color);
+            text-align: center;
+        }
+        .card {
+            background: var(--card-bg-color);
+            border-radius: 8px;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+            padding: 20px;
+            margin-bottom: 20px;
+        }
+        .control-group {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 20px;
+            align-items: center;
+            margin-bottom: 20px;
+        }
+        .control-group > div {
+            flex: 1;
+            min-width: 150px;
+        }
+        label {
+            display: block;
+            margin-bottom: 5px;
+            font-weight: bold;
+        }
+        select, input[type="number"] {
+            width: 100%;
+            padding: 10px;
+            border-radius: 4px;
+            border: 1px solid #bdc3c7;
+            box-sizing: border-box;
+        }
+        button {
+            width: 100%;
+            padding: 12px;
+            border: none;
+            border-radius: 4px;
+            color: white;
+            font-size: 16px;
+            cursor: pointer;
+            transition: background-color: 0.3s;
+        }
+        #startButton {
+            background-color: var(--secondary-color);
+        }
+        #startButton:disabled {
+            background-color: #95a5a6;
+            cursor: not-allowed;
+        }
+        .status-box {
+            padding: 15px;
+            border-radius: 4px;
+            text-align: center;
+            font-size: 1.1em;
+            font-weight: bold;
+        }
+        .status-idle { background-color: #f1c40f; color: var(--primary-color); }
+        .status-measuring { background-color: var(--success-color); color: white; }
+        .status-finished { background-color: var(--accent-color); color: white; }
+        #timer {
+            font-size: 1.5em;
+            font-weight: bold;
+            color: var(--primary-color);
+            text-align: center;
+            margin-top: 10px;
+        }
+        #results {
+            display: none;
+        }
+        #results h3 {
+            text-align: center;
+            color: var(--primary-color);
+        }
+        #qualityResult {
+            text-align: center;
+            font-size: 1.8em;
+            font-weight: bold;
+            padding: 20px;
+            border-radius: 5px;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Food Quality Monitoring System</h1>
+        <div class="card" id="control-panel">
+            <h2>Configuration</h2>
+            <div class="control-group">
+                <div>
+                    <label for="foodType">Food Type:</label>
+                    <select id="foodType">
+                        <option value="liquid">Liquid Food</option>
+                        <option value="solid">Solid Food</option>
+                    </select>
+                </div>
+                <div>
+                    <label for="duration">Time (seconds):</label>
+                    <input type="number" id="duration" value="30" min="5">
+                </div>
+            </div>
+            <button id="startButton">Start Measurement</button>
+        </div>
+        <div class="card">
+            <h2>Status</h2>
+            <div id="status" class="status-box status-idle">IDLE</div>
+            <div id="timer">00:00</div>
+        </div>
+        <div class="card">
+            <h2>Live Sensor Data</h2>
+            <canvas id="sensorChart"></canvas>
+        </div>
+        <div class="card" id="results">
+            <h3>Final Assessment</h3>
+            <div id="qualityResult"></div>
+        </div>
+    </div>
+    <script>
+        let websocket;
+        let chart;
+        let timerInterval;
+        window.onload = function() {
+            initWebSocket();
+            initChart();
+        };
+        function initWebSocket() {
+            const gateway = `ws://${window.location.hostname}:81/`;
+            console.log('Connecting to WebSocket at: ' + gateway);
+            websocket = new WebSocket(gateway);
+            websocket.onopen = onOpen;
+            websocket.onclose = onClose;
+            websocket.onmessage = onMessage;
+        }
+        function onOpen(event) { console.log('Connection opened'); }
+        function onClose(event) {
+            console.log('Connection closed');
+            setTimeout(initWebSocket, 2000);
+        }
+        function onMessage(event) {
+            console.log(event.data);
+            const data = JSON.parse(event.data);
+            if (data.type === 'sensorData') {
+                updateChart(data.time, data.temp, data.humidity, data.odor, data.turbidity);
+            } else if (data.type === 'statusUpdate') {
+                updateStatus(data.status, data.remaining);
+            } else if (data.type === 'result') {
+                displayResults(data.quality);
+            }
+        }
+        function initChart() {
+            const ctx = document.getElementById('sensorChart').getContext('2d');
+            chart = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    labels: [],
+                    datasets: [
+                        { label: 'Temperature (°C)', borderColor: 'rgb(255, 99, 132)', data: [], fill: false, yAxisID: 'y' },
+                        { label: 'Humidity (%)', borderColor: 'rgb(54, 162, 235)', data: [], fill: false, yAxisID: 'y' },
+                        { label: 'Odor Level', borderColor: 'rgb(75, 192, 192)', data: [], fill: false, yAxisID: 'y1' },
+                        { label: 'Turbidity', borderColor: 'rgb(153, 102, 255)', data: [], fill: false, yAxisID: 'y1' }
+                    ]
+                },
+                options: {
+                    responsive: true,
+                    interaction: { mode: 'index', intersect: false },
+                    stacked: false,
+                    scales: {
+                        x: { display: true, title: { display: true, text: 'Time (s)' }},
+                        y: { type: 'linear', display: true, position: 'left', title: { display: true, text: 'Temp/Humidity' }},
+                        y1: { type: 'linear', display: true, position: 'right', title: { display: true, text: 'Odor/Turbidity' }, grid: { drawOnChartArea: false }}
+                    }
+                }
+            });
+        }
+        function updateChart(time, temp, humidity, odor, turbidity) {
+            chart.data.labels.push(time);
+            chart.data.datasets[0].data.push(temp);
+            chart.data.datasets[1].data.push(humidity);
+            chart.data.datasets[2].data.push(odor);
+            chart.data.datasets[3].data.push(turbidity);
+            const maxDataPoints = 100;
+            if (chart.data.labels.length > maxDataPoints) {
+                chart.data.labels.shift();
+                chart.data.datasets.forEach(dataset => { dataset.data.shift(); });
+            }
+            chart.update();
+        }
+        function resetChart() {
+            chart.data.labels = [];
+            chart.data.datasets.forEach(dataset => { dataset.data = []; });
+            chart.update();
+        }
+        document.getElementById('startButton').addEventListener('click', () => {
+            const foodType = document.getElementById('foodType').value;
+            const duration = document.getElementById('duration').value;
+            const command = { action: 'start', foodType: foodType, duration: parseInt(duration) };
+            websocket.send(JSON.stringify(command));
+            document.getElementById('startButton').disabled = true;
+            document.getElementById('results').style.display = 'none';
+            resetChart();
+        });
+        function updateStatus(status, remainingSeconds) {
+            const statusEl = document.getElementById('status');
+            statusEl.textContent = status.toUpperCase();
+            statusEl.className = 'status-box';
+            if (status === 'idle') {
+                statusEl.classList.add('status-idle');
+                document.getElementById('startButton').disabled = false;
+                stopTimer();
+                document.getElementById('timer').textContent = "00:00";
+            } else if (status === 'measuring') {
+                statusEl.classList.add('status-measuring');
+                startTimer(remainingSeconds);
+            } else if (status === 'finished') {
+                statusEl.classList.add('status-finished');
+                document.getElementById('startButton').disabled = false;
+                stopTimer();
+            }
+        }
+        function startTimer(duration) {
+            let timer = duration;
+            const timerEl = document.getElementById('timer');
+            function update() {
+                let minutes = Math.floor(timer / 60);
+                let seconds = timer % 60;
+                minutes = minutes < 10 ? '0' + minutes : minutes;
+                seconds = seconds < 10 ? '0' + seconds : seconds;
+                timerEl.textContent = `${minutes}:${seconds}`;
+                if (--timer < 0) { stopTimer(); }
+            }
+            clearInterval(timerInterval);
+            update();
+            timerInterval = setInterval(update, 1000);
+        }
+        function stopTimer() { clearInterval(timerInterval); }
+        function displayResults(quality) {
+            const resultsEl = document.getElementById('results');
+            const qualityEl = document.getElementById('qualityResult');
+            resultsEl.style.display = 'block';
+            qualityEl.textContent = quality;
+            if (quality === 'EXCELLENT' || quality === 'GOOD') {
+                qualityEl.style.backgroundColor = 'var(--success-color)';
+                qualityEl.style.color = 'white';
+            } else if (quality === 'MODERATE') {
+                qualityEl.style.backgroundColor = '#f1c40f';
+                qualityEl.style.color = 'var(--primary-color)';
+            } else {
+                qualityEl.style.backgroundColor = 'var(--accent-color)';
+                qualityEl.style.color = 'white';
+            }
+        }
+    </script>
+</body>
+</html>
+)rawliteral";
+
+// =============================================================================
+// --- LCD FUNCTIONS ---
+// =============================================================================
+void showLcdRisingAnimation() {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Starting Test...");
+    for (int i = 0; i < 16; i++) {
+        lcd.setCursor(i, 1);
+        lcd.write(255);
+        delay(60);
+    }
+}
+
+void updateLcdDisplay() {
+    if(currentState != lastState) {
+        lcd.clear();
+        switch(currentState) {
+            case S_IDLE:
+                lcd.setCursor(0, 0);
+                lcd.print("System Ready");
+                lcd.setCursor(0, 1);
+                lcd.print(WiFi.localIP()); // Show IP when idle
+                break;
+            case S_MEASURING:
+                lastLcdUpdateTime = millis() - 5001;
+                break;
+            case S_FINISHED:
+                // Final result is handled in finishMeasurement()
+                break;
+        }
+        lastState = currentState;
+    }
+
+    if (currentState == S_MEASURING) {
+        if (millis() - lastLcdUpdateTime > 5000) {
+            lastLcdUpdateTime = millis();
+            lcdDisplayIndex = (lcdDisplayIndex + 1) % 4;
+            lcd.clear();
+
+            lcd.setCursor(0, 0);
+            long remaining = (measurementStartTime + measurementDuration - millis()) / 1000;
+            if (remaining < 0) remaining = 0;
+            char buf[17];
+            snprintf(buf, sizeof(buf), "Time Left: %02ld:%02ld", remaining / 60, remaining % 60);
+            lcd.print(buf);
+
+            lcd.setCursor(0, 1);
+            switch (lcdDisplayIndex) {
+                case 0: snprintf(buf, sizeof(buf), "Temp: %.1fC", temperature); break;
+                case 1: snprintf(buf, sizeof(buf), "Humidity: %.1f%%", humidity); break;
+                case 2: snprintf(buf, sizeof(buf), "Odor Level: %d", odorValue); break;
+                case 3: snprintf(buf, sizeof(buf), "Turbidity: %d", turbidityValue); break;
+            }
+            lcd.print(buf);
+        }
+    }
+}
+
+// =============================================================================
+// --- WEBSOCKET EVENT HANDLER ---
+// =============================================================================
+void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
+    switch (type) {
+        case WStype_DISCONNECTED:
+            Serial.printf("[%u] Disconnected!\n", num);
+            break;
+        case WStype_CONNECTED: {
+            IPAddress ip = webSocket.remoteIP(num);
+            Serial.printf("[%u] Connected from %d.%d.%d.%d url: %s\n", num, ip[0], ip[1], ip[2], ip[3], payload);
+
+            JSONVar statusUpdate;
+            statusUpdate["type"] = "statusUpdate";
+            statusUpdate["status"] = "idle";
+            statusUpdate["remaining"] = 0;
+
+            // CORRECTED: Store the JSON output in a String variable first
+            String jsonString = JSON.stringify(statusUpdate);
+            webSocket.sendTXT(num, jsonString);
+            break;
+        }
+        case WStype_TEXT: {
+            Serial.printf("[%u] get Text: %s\n", num, payload);
+
+            JSONVar command = JSON.parse((const char*) payload);
+            if (JSON.typeof(command) == "undefined") {
+                Serial.println("Parsing input failed!");
+                return;
+            }
+
+            if (command.hasOwnProperty("action") && String((const char*) command["action"]) == "start") {
+                if (currentState != S_MEASURING) {
+                    foodType = String((const char*) command["foodType"]);
+                    measurementDuration = (long)command["duration"] * 1000;
+                    Serial.printf("Starting measurement. Type: %s, Duration: %lu ms\n", foodType.c_str(), measurementDuration);
+
+                    currentState = S_MEASURING;
+                    measurementStartTime = millis();
+                    measurementCount = 0;
+                    tempSum = 0; humiditySum = 0; odorSum = 0; turbiditySum = 0;
+
+                    showLcdRisingAnimation();
+                }
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+// =============================================================================
+// --- SENSOR & LOGIC FUNCTIONS ---
+// =============================================================================
+void readAllSensors() {
+    // Read new values
+    float new_humidity = dht.readHumidity();
+    float new_temperature = dht.readTemperature();
+    
+    // Only update global variables if the reading was successful
+    if (!isnan(new_humidity) && !isnan(new_temperature)) {
+        humidity = new_humidity;
+        temperature = new_temperature;
+    } else {
+        Serial.println("Failed to read from DHT sensor!");
+    }
+
+    turbidityValue = analogRead(TURBIDITY_PIN);
+    odorValue = analogRead(ODOR_SENSOR_PIN);
+}
+
+void finishMeasurement() {
+    currentState = S_FINISHED;
+    Serial.println("Measurement finished.");
+
+    String qualityResult = "UNDEFINED";
+    float avgTemp = 0, avgHumidity = 0, avgOdor = 0, avgTurbidity = 0;
+
+    if (measurementCount > 0) {
+        avgTemp = tempSum / measurementCount;
+        avgHumidity = humiditySum / measurementCount;
+        avgOdor = (float)odorSum / measurementCount;
+        avgTurbidity = (float)turbiditySum / measurementCount;
+
+        Serial.printf("Averages: T:%.1f, H:%.1f, Odor:%.1f, Turb:%.1f\n", avgTemp, avgHumidity, avgOdor, avgTurbidity);
+
+        if (foodType == "liquid") {
+            if (avgOdor < 1500 && avgTurbidity > 2000 && avgTemp < 10) qualityResult = "EXCELLENT";
+            else if (avgOdor < 2000 && avgTurbidity > 1500 && avgTemp < 15) qualityResult = "GOOD";
+            else if (avgOdor < 2500 && avgTurbidity > 1000) qualityResult = "MODERATE";
+            else qualityResult = "POOR";
+        }
+        else if (foodType == "solid") {
+            if (avgOdor < 1300 && avgHumidity < 40) qualityResult = "EXCELLENT";
+            else if (avgOdor < 1800 && avgHumidity < 55) qualityResult = "GOOD";
+            else if (avgOdor < 2400 && avgHumidity < 70) qualityResult = "MODERATE";
+            else qualityResult = "POOR";
+        }
+    }
+
+    JSONVar resultJSON;
+    resultJSON["type"] = "result";
+    resultJSON["quality"] = qualityResult;
+    // CORRECTED: Store the JSON output in a String variable first
+    String resultString = JSON.stringify(resultJSON);
+    webSocket.broadcastTXT(resultString);
+
+    JSONVar statusUpdate;
+    statusUpdate["type"] = "statusUpdate";
+    statusUpdate["status"] = "finished";
+    statusUpdate["remaining"] = 0;
+    // CORRECTED: Store the JSON output in a String variable first
+    String statusString = JSON.stringify(statusUpdate);
+    webSocket.broadcastTXT(statusString);
+
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Test Complete!");
+    lcd.setCursor(0, 1);
+    String lcdResultString = "Result: " + qualityResult;
+    lcd.print(lcdResultString.substring(0, 16));
+
+    delay(10000);
+    currentState = S_IDLE;
+}
+
+// =============================================================================
+// --- SETUP ---
+// =============================================================================
+void setup() {
+    Serial.begin(115200);
+
+    Wire.begin(I2C_SDA, I2C_SCL);
+    lcd.init();
+    lcd.backlight();
+    lcd.setCursor(0, 0);
+    lcd.print("Booting System...");
+    delay(1000);
+
+    dht.begin();
+
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Connecting to");
+    lcd.setCursor(0, 1);
+    lcd.print(ssid);
+    Serial.print("Connecting to ");
+    Serial.println(ssid);
+
+    WiFi.begin(ssid, password);
+    while (WiFi.status() != WL_CONNECTED) {
+        delay(500);
+        Serial.print(".");
+    }
+    Serial.println("");
+    Serial.println("WiFi connected!");
+    Serial.print("IP address: ");
+    Serial.println(WiFi.localIP());
+
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Connected!");
+    lcd.setCursor(0, 1);
+    lcd.print(WiFi.localIP());
+    delay(3000);
+    
+    server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
+        request->send_P(200, "text/html", index_html);
+    });
+    server.begin();
+    Serial.println("HTTP server started");
+
+    webSocket.begin();
+    webSocket.onEvent(onWebSocketEvent);
+    Serial.println("WebSocket server started");
+}
+
+// =============================================================================
+// --- MAIN LOOP ---
+// =============================================================================
+void loop() {
+    webSocket.loop();
+
+    if (currentState == S_MEASURING) {
+        if (millis() - measurementStartTime >= measurementDuration) {
+            finishMeasurement();
+        } else {
+            if (millis() - lastSensorReadTime >= 1000) {
+                lastSensorReadTime = millis();
+                readAllSensors();
+
+                // Accumulate sums for averaging
+                tempSum += temperature;
+                humiditySum += humidity;
+                odorSum += odorValue;
+                turbiditySum += turbidityValue;
+                measurementCount++;
+
+                float elapsedTime = (millis() - measurementStartTime) / 1000.0;
+
+                JSONVar sensorData;
+                sensorData["type"] = "sensorData";
+                sensorData["time"] = String(elapsedTime, 1);
+                sensorData["temp"] = String(temperature, 1);
+                sensorData["humidity"] = String(humidity, 1);
+                sensorData["odor"] = odorValue;
+                sensorData["turbidity"] = turbidityValue;
+                // CORRECTED: Store the JSON output in a String variable first
+                String sensorString = JSON.stringify(sensorData);
+                webSocket.broadcastTXT(sensorString);
+
+                JSONVar statusUpdate;
+                statusUpdate["type"] = "statusUpdate";
+                statusUpdate["status"] = "measuring";
+                long remaining = (measurementStartTime + measurementDuration - millis()) / 1000;
+                statusUpdate["remaining"] = remaining > 0 ? remaining : 0;
+                // CORRECTED: Store the JSON output in a String variable first
+                String statusString = JSON.stringify(statusUpdate);
+                webSocket.broadcastTXT(statusString);
+            }
+        }
+    } else { // When IDLE or FINISHED, just send a slow update
+        if (millis() - lastSensorReadTime >= 2000) {
+            lastSensorReadTime = millis();
+            readAllSensors();
+            
+            JSONVar sensorData;
+            sensorData["type"] = "sensorData";
+            sensorData["time"] = "0.0"; // No elapsed time in idle
+            sensorData["temp"] = String(temperature, 1);
+            sensorData["humidity"] = String(humidity, 1);
+            sensorData["odor"] = odorValue;
+            sensorData["turbidity"] = turbidityValue;
+            String sensorString = JSON.stringify(sensorData);
+            webSocket.broadcastTXT(sensorString);
+        }
+    }
+
+    updateLcdDisplay();
+}
